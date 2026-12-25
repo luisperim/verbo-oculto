@@ -418,17 +418,37 @@ export function RoundPlayScreen({
           </div>
 
           {isHost ? (
-            <button
-              type="button"
-              onClick={onStartBonusVote}
-              className="w-full py-4 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-400 hover:from-amber-300 hover:to-orange-300 text-slate-950 font-bold text-base shadow-lg flex items-center justify-center gap-2 transition-all cursor-pointer"
-            >
-              <Award className="w-5 h-5" />
-              Abrir Votação Bônus (+2 pts)
-            </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={onStartBonusVote}
+                className="w-full py-4 px-5 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-400 hover:from-amber-300 hover:to-orange-300 text-slate-950 font-bold text-base shadow-lg flex items-center justify-center gap-2 transition-all cursor-pointer"
+              >
+                <Award className="w-5 h-5" />
+                Abrir Votação Bônus (+2 pts)
+              </button>
+
+              <button
+                type="button"
+                onClick={onNextRound}
+                className="w-full py-4 px-5 rounded-2xl bg-gradient-to-r from-emerald-400 to-teal-400 hover:from-emerald-300 hover:to-teal-300 text-slate-950 font-bold text-base shadow-lg flex items-center justify-center gap-2 transition-all cursor-pointer"
+              >
+                {isLastRound ? (
+                  <>
+                    <Trophy className="w-5 h-5" />
+                    Ver Ranking Final
+                  </>
+                ) : (
+                  <>
+                    Próxima Rodada
+                    <ArrowRight className="w-5 h-5" />
+                  </>
+                )}
+              </button>
+            </div>
           ) : (
             <div className="text-center text-sm text-slate-400 py-2">
-              Aguardando o host abrir a votação bônus...
+              Aguardando o host avançar ou abrir a votação bônus...
             </div>
           )}
         </div>
