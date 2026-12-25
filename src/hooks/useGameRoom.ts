@@ -123,15 +123,39 @@ export function useGameRoom() {
     return chosen;
   }, []);
 
+function humanizeRealDefinition(definition: string, playerTexts: string[]): string {
+  let text = definition.trim().replace(/;/g, ',');
+
+  const hasPlayers = playerTexts.length > 0;
+  const lowercaseCount = playerTexts.filter((t) => /^[a-zà-ú]/.test(t.trim())).length;
+  const periodCount = playerTexts.filter((t) => t.trim().endsWith('.')).length;
+
+  const useLowercase = hasPlayers
+    ? lowercaseCount >= playerTexts.length / 2
+    : Math.random() < 0.75;
+  const keepPeriod = hasPlayers ? periodCount > playerTexts.length / 2 : false;
+
+  if (!keepPeriod) {
+    text = text.replace(/\.+$/, '');
+  }
+  if (useLowercase && text.length > 0) {
+    text = text[0].toLowerCase() + text.slice(1);
+  }
+  return text;
+}
+
   const advanceToVoting = useCallback(() => {
     const current = stateRef.current;
     const wordEntry = currentWordRef.current;
     if (!current || !current.round || !wordEntry || current.phase !== 'writing') return;
 
+    const playerTexts = Array.from(submissionsRef.current.values());
+    const humanizedReal = humanizeRealDefinition(wordEntry.definition, playerTexts);
+
     const rawOptions: DefinitionOption[] = [
       {
         id: '__REAL__',
-        text: wordEntry.definition,
+        text: humanizedReal,
         isReal: true,
         voterIds: [],
       },
