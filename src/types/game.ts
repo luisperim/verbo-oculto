@@ -29,8 +29,8 @@ export interface GameConfig {
 export interface DefinitionOption {
   id: string; // '__REAL__' or playerId
   text: string;
-  authorId?: string; // omitted for guests during 'voting'
-  isReal?: boolean; // omitted for guests during 'voting'
+  authorId?: string;
+  isReal?: boolean;
   voterIds: string[];
 }
 
@@ -50,13 +50,16 @@ export interface BonusResult {
 export interface RoundState {
   roundNumber: number;
   word: string;
-  realDefinition?: string; // hidden during writing/voting for guests
+  realDefinition?: string;
   phaseEndsAt: number | null; // epoch ms
   submittedPlayerIds: string[];
+  submissions?: Record<string, string>;
   options: DefinitionOption[];
   votedPlayerIds: string[];
+  votes?: Record<string, string>;
   scoreDeltas: RoundScoreDelta[];
   bonusVotedPlayerIds: string[];
+  bonusVotes?: Record<string, string>;
   bonusResult: BonusResult | null;
 }
 
@@ -66,14 +69,5 @@ export interface GameState {
   config: GameConfig;
   players: Player[];
   round: RoundState | null;
+  usedWords?: string[];
 }
-
-export type ClientMessage =
-  | { type: 'JOIN'; payload: { playerId: string; nick: string; avatarId: string } }
-  | { type: 'SUBMIT_DEFINITION'; payload: { playerId: string; text: string } }
-  | { type: 'CAST_VOTE'; payload: { playerId: string; optionId: string } }
-  | { type: 'CAST_BONUS_VOTE'; payload: { playerId: string; targetId: string } };
-
-export type HostMessage =
-  | { type: 'STATE_SYNC'; payload: GameState }
-  | { type: 'ERROR'; payload: { message: string } };

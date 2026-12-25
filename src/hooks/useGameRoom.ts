@@ -1,19 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import mqtt, { type MqttClient } from 'mqtt';
+import { doc, onSnapshot, runTransaction, setDoc, updateDoc } from 'firebase/firestore';
 import { DIFFICULT_WORDS, type WordEntry } from '../data/words';
+import { db } from '../lib/firebase';
 import type {
   BonusResult,
-  ClientMessage,
   DefinitionOption,
   GameConfig,
   GameState,
-  HostMessage,
   Player,
   RoundScoreDelta,
 } from '../types/game';
 
-const MQTT_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
-const TOPIC_PREFIX = 'verbo-oculto/v1';
+const ROOMS_COLLECTION = 'verbo_oculto_rooms';
 
 function getOrCreatePlayerId(): string {
   const key = 'verbo_oculto_player_id';
@@ -43,28 +41,158 @@ function shuffleArray<T>(items: T[]): T[] {
   return arr;
 }
 
-/**
- * Sanitiza o estado enviado aos convidados para que ninguém possa
- * inspecionar o tráfego de rede e descobrir qual definição é a verdadeira
- * antes da fase de revelação.
- */
-function sanitizeStateForGuest(state: GameState, guestId: string): GameState {
-  if (!state.round) return state;
-  const hideTruth = state.phase === 'writing' || state.phase === 'voting';
-  if (!hideTruth) return state;
+function pickNextWord(usedWords: string[]): { entry: WordEntry; nextUsed: string[] } {
+  const usedSet = new Set(usedWords);
+  const available = DIFFICULT_WORDS.filter((w) => !usedSet.has(w.word));
+  const pool = available.length > 0 ? available : DIFFICULT_WORDS;
+  const baseUsed = available.length > 0 ? usedWords : [];
+  const chosen = pool[Math.floor(Math.random() * pool.length)];
+  return { entry: chosen, nextUsed: [...baseUsed, chosen.word] };
+}
+
+function buildVotingState(state: GameState): GameState {
+  if (!state.round || state.phase !== 'writing') return state;
+  const submissions = state.round.submissions ?? {};
+
+  const rawOptions: DefinitionOption[] = [
+    {
+      id: '__REAL__',
+      text: state.round.realDefinition ?? '',
+      isReal: true,
+      voterIds: [],
+    },
+  ];
+
+  for (const [authorId, text] of Object.entries(submissions)) {
+    rawOptions.push({
+      id: authorId,
+      text,
+      authorId,
+      isReal: false,
+      voterIds: [],
+    });
+  }
 
   return {
     ...state,
+    phase: 'voting',
     round: {
       ...state.round,
-      realDefinition: undefined,
-      options: state.round.options.map((opt) => ({
-        id: opt.id === '__REAL__' ? 'opt_real_hidden' : opt.id,
-        text: opt.text,
-        authorId: opt.authorId === guestId ? guestId : undefined,
-        isReal: undefined,
-        voterIds: [],
-      })),
+      phaseEndsAt: null,
+      options: shuffleArray(rawOptions),
+      votedPlayerIds: [],
+      votes: {},
+    },
+  };
+}
+
+function buildRevealState(state: GameState): GameState {
+  if (!state.round || state.phase !== 'voting') return state;
+  const votes = state.round.votes ?? {};
+
+  const optionsWithVotes: DefinitionOption[] = state.round.options.map((opt) => {
+    const voterIds: string[] = [];
+    for (const [voterId, votedOptId] of Object.entries(votes)) {
+      if (votedOptId === opt.id) voterIds.push(voterId);
+    }
+    return { ...opt, voterIds };
+  });
+
+  const realOption = optionsWithVotes.find((o) => o.id === '__REAL__');
+  const realVoterSet = new Set(realOption?.voterIds ?? []);
+
+  const votesReceivedByPlayer = new Map<string, number>();
+  for (const opt of optionsWithVotes) {
+    if (opt.id !== '__REAL__' && opt.authorId) {
+      votesReceivedByPlayer.set(opt.authorId, opt.voterIds.length);
+    }
+  }
+
+  const scoreDeltas: RoundScoreDelta[] = [];
+  const updatedPlayers: Player[] = state.players.map((p) => {
+    const votesReceived = votesReceivedByPlayer.get(p.id) ?? 0;
+    const guessedCorrectly = realVoterSet.has(p.id);
+    const pointsEarned = votesReceived + (guessedCorrectly ? 1 : 0);
+
+    scoreDeltas.push({
+      playerId: p.id,
+      votesReceived,
+      guessedCorrectly,
+      pointsEarned,
+    });
+
+    return {
+      ...p,
+      score: p.score + pointsEarned,
+      stats: {
+        ...p.stats,
+        votesReceived: p.stats.votesReceived + votesReceived,
+        correctGuesses: p.stats.correctGuesses + (guessedCorrectly ? 1 : 0),
+      },
+    };
+  });
+
+  return {
+    ...state,
+    phase: 'reveal',
+    players: updatedPlayers,
+    round: {
+      ...state.round,
+      options: optionsWithVotes,
+      scoreDeltas,
+    },
+  };
+}
+
+function buildBonusResultState(state: GameState): GameState {
+  if (!state.round || state.phase !== 'bonus_vote') return state;
+  const bonusVotes = state.round.bonusVotes ?? {};
+
+  const votesByTarget: Record<string, string[]> = {};
+  for (const [voterId, targetId] of Object.entries(bonusVotes)) {
+    if (!votesByTarget[targetId]) votesByTarget[targetId] = [];
+    votesByTarget[targetId].push(voterId);
+  }
+
+  const totalVotes = Object.keys(bonusVotes).length;
+  let winnerId: string | null = null;
+
+  if (totalVotes > 0) {
+    for (const [targetId, voters] of Object.entries(votesByTarget)) {
+      if (targetId !== '__NONE__' && voters.length > totalVotes / 2) {
+        winnerId = targetId;
+        break;
+      }
+    }
+  }
+
+  const updatedPlayers = state.players.map((p) => {
+    if (p.id === winnerId) {
+      return {
+        ...p,
+        score: p.score + 2,
+        stats: {
+          ...p.stats,
+          bonusWins: p.stats.bonusWins + 1,
+        },
+      };
+    }
+    return p;
+  });
+
+  const bonusResult: BonusResult = {
+    winnerId,
+    votesByTarget,
+    totalVotes,
+  };
+
+  return {
+    ...state,
+    phase: 'bonus_result',
+    players: updatedPlayers,
+    round: {
+      ...state.round,
+      bonusResult,
     },
   };
 }
@@ -72,311 +200,56 @@ function sanitizeStateForGuest(state: GameState, guestId: string): GameState {
 export function useGameRoom() {
   const [playerId] = useState<string>(() => getOrCreatePlayerId());
   const [gameState, setGameState] = useState<GameState | null>(null);
-  const [isHost, setIsHost] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<
     'idle' | 'connecting' | 'connected' | 'error'
   >('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [mySubmission, setMySubmission] = useState<string>('');
-  const [myVote, setMyVote] = useState<string | null>(null);
-  const [myBonusVote, setMyBonusVote] = useState<string | null>(null);
 
-  const clientRef = useRef<MqttClient | null>(null);
+  const unsubRef = useRef<(() => void) | null>(null);
   const roomIdRef = useRef<string | null>(null);
   const stateRef = useRef<GameState | null>(null);
 
-  // Dados privados da rodada atual mantidos apenas no Host
-  const currentWordRef = useRef<WordEntry | null>(null);
-  const usedWordsRef = useRef<Set<string>>(new Set());
-  const submissionsRef = useRef<Map<string, string>>(new Map());
-  const votesRef = useRef<Map<string, string>>(new Map());
-  const bonusVotesRef = useRef<Map<string, string>>(new Map());
-
-  const broadcastState = useCallback((nextState: GameState) => {
-    stateRef.current = nextState;
-    setGameState(nextState);
-
-    const client = clientRef.current;
-    const roomId = roomIdRef.current;
-    if (!client || !client.connected || !roomId) return;
-
-    for (const p of nextState.players) {
-      if (p.isHost) continue;
-      const sanitized = sanitizeStateForGuest(nextState, p.id);
-      const msg: HostMessage = { type: 'STATE_SYNC', payload: sanitized };
-      client.publish(`${TOPIC_PREFIX}/${roomId}/state/${p.id}`, JSON.stringify(msg), {
-        qos: 1,
-      });
-    }
-  }, []);
-
-  const pickNextWord = useCallback((): WordEntry => {
-    const available = DIFFICULT_WORDS.filter((w) => !usedWordsRef.current.has(w.word));
-    const pool = available.length > 0 ? available : DIFFICULT_WORDS;
-    if (available.length === 0) {
-      usedWordsRef.current.clear();
-    }
-    const chosen = pool[Math.floor(Math.random() * pool.length)];
-    usedWordsRef.current.add(chosen.word);
-    return chosen;
-  }, []);
-
-  const advanceToVoting = useCallback(() => {
-    const current = stateRef.current;
-    const wordEntry = currentWordRef.current;
-    if (!current || !current.round || !wordEntry || current.phase !== 'writing') return;
-
-    const rawOptions: DefinitionOption[] = [
-      {
-        id: '__REAL__',
-        text: wordEntry.definition,
-        isReal: true,
-        voterIds: [],
-      },
-    ];
-
-    for (const [authorId, text] of submissionsRef.current.entries()) {
-      rawOptions.push({
-        id: authorId,
-        text,
-        authorId,
-        isReal: false,
-        voterIds: [],
-      });
-    }
-
-    votesRef.current.clear();
-
-    const nextState: GameState = {
-      ...current,
-      phase: 'voting',
-      round: {
-        ...current.round,
-        phaseEndsAt: null,
-        options: shuffleArray(rawOptions),
-        votedPlayerIds: [],
-      },
-    };
-    broadcastState(nextState);
-  }, [broadcastState]);
-
-  const advanceToReveal = useCallback(() => {
-    const current = stateRef.current;
-    const wordEntry = currentWordRef.current;
-    if (!current || !current.round || !wordEntry || current.phase !== 'voting') return;
-
-    const optionsWithVotes: DefinitionOption[] = current.round.options.map((opt) => {
-      const voterIds: string[] = [];
-      for (const [voterId, votedOptId] of votesRef.current.entries()) {
-        if (votedOptId === opt.id) {
-          voterIds.push(voterId);
-        }
-      }
-      return { ...opt, voterIds };
-    });
-
-    const realOption = optionsWithVotes.find((o) => o.id === '__REAL__');
-    const realVoterSet = new Set(realOption?.voterIds ?? []);
-
-    const votesReceivedByPlayer = new Map<string, number>();
-    for (const opt of optionsWithVotes) {
-      if (opt.id !== '__REAL__' && opt.authorId) {
-        votesReceivedByPlayer.set(opt.authorId, opt.voterIds.length);
-      }
-    }
-
-    const scoreDeltas: RoundScoreDelta[] = [];
-    const updatedPlayers: Player[] = current.players.map((p) => {
-      const votesReceived = votesReceivedByPlayer.get(p.id) ?? 0;
-      const guessedCorrectly = realVoterSet.has(p.id);
-      const pointsEarned = votesReceived + (guessedCorrectly ? 1 : 0);
-
-      scoreDeltas.push({
-        playerId: p.id,
-        votesReceived,
-        guessedCorrectly,
-        pointsEarned,
-      });
-
-      return {
-        ...p,
-        score: p.score + pointsEarned,
-        stats: {
-          ...p.stats,
-          votesReceived: p.stats.votesReceived + votesReceived,
-          correctGuesses: p.stats.correctGuesses + (guessedCorrectly ? 1 : 0),
-        },
-      };
-    });
-
-    const nextState: GameState = {
-      ...current,
-      phase: 'reveal',
-      players: updatedPlayers,
-      round: {
-        ...current.round,
-        realDefinition: wordEntry.definition,
-        options: optionsWithVotes,
-        scoreDeltas,
-      },
-    };
-    broadcastState(nextState);
-  }, [broadcastState]);
-
-  const finishBonusVote = useCallback(() => {
-    const current = stateRef.current;
-    if (!current || !current.round || current.phase !== 'bonus_vote') return;
-
-    const votesByTarget: Record<string, string[]> = {};
-    for (const [voterId, targetId] of bonusVotesRef.current.entries()) {
-      if (!votesByTarget[targetId]) votesByTarget[targetId] = [];
-      votesByTarget[targetId].push(voterId);
-    }
-
-    const totalVotes = bonusVotesRef.current.size;
-    let winnerId: string | null = null;
-
-    if (totalVotes > 0) {
-      for (const [targetId, voters] of Object.entries(votesByTarget)) {
-        if (targetId !== '__NONE__' && voters.length > totalVotes / 2) {
-          winnerId = targetId;
-          break;
-        }
-      }
-    }
-
-    const updatedPlayers = current.players.map((p) => {
-      if (p.id === winnerId) {
-        return {
-          ...p,
-          score: p.score + 2,
-          stats: {
-            ...p.stats,
-            bonusWins: p.stats.bonusWins + 1,
-          },
-        };
-      }
-      return p;
-    });
-
-    const bonusResult: BonusResult = {
-      winnerId,
-      votesByTarget,
-      totalVotes,
-    };
-
-    const nextState: GameState = {
-      ...current,
-      phase: 'bonus_result',
-      players: updatedPlayers,
-      round: {
-        ...current.round,
-        bonusResult,
-      },
-    };
-    broadcastState(nextState);
-  }, [broadcastState]);
-
-  const handleHostAction = useCallback(
-    (msg: ClientMessage) => {
-      const current = stateRef.current;
-      if (!current) return;
-
-      if (msg.type === 'JOIN') {
-        const { playerId: guestId, nick: guestNick, avatarId: guestAvatar } = msg.payload;
-        const existingIdx = current.players.findIndex((p) => p.id === guestId);
-        let nextPlayers: Player[];
-        if (existingIdx >= 0) {
-          nextPlayers = current.players.map((p) =>
-            p.id === guestId
-              ? { ...p, nick: guestNick.trim(), avatarId: guestAvatar, connected: true }
-              : p
-          );
-        } else {
-          nextPlayers = [
-            ...current.players,
-            {
-              id: guestId,
-              nick: guestNick.trim(),
-              avatarId: guestAvatar,
-              isHost: false,
-              connected: true,
-              score: 0,
-              stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
-            },
-          ];
-        }
-        broadcastState({ ...current, players: nextPlayers });
-      } else if (msg.type === 'SUBMIT_DEFINITION') {
-        if (current.phase !== 'writing' || !current.round) return;
-        const cleanText = msg.payload.text.trim();
-        if (!cleanText) return;
-
-        submissionsRef.current.set(msg.payload.playerId, cleanText);
-        const submittedIds = Array.from(submissionsRef.current.keys());
-        const connectedPlayers = current.players.filter((p) => p.connected);
-
-        const nextState: GameState = {
-          ...current,
-          round: {
-            ...current.round,
-            submittedPlayerIds: submittedIds,
-          },
-        };
-        broadcastState(nextState);
-
-        if (connectedPlayers.length > 0 && connectedPlayers.every((p) => submissionsRef.current.has(p.id))) {
-          advanceToVoting();
-        }
-      } else if (msg.type === 'CAST_VOTE') {
-        if (current.phase !== 'voting' || !current.round) return;
-        const { playerId: voterId, optionId } = msg.payload;
-        const resolvedOptionId = optionId === 'opt_real_hidden' ? '__REAL__' : optionId;
-        if (resolvedOptionId === voterId) return;
-
-        votesRef.current.set(voterId, resolvedOptionId);
-        const votedIds = Array.from(votesRef.current.keys());
-        const connectedPlayers = current.players.filter((p) => p.connected);
-
-        const nextState: GameState = {
-          ...current,
-          round: {
-            ...current.round,
-            votedPlayerIds: votedIds,
-          },
-        };
-        broadcastState(nextState);
-
-        if (connectedPlayers.length > 0 && connectedPlayers.every((p) => votesRef.current.has(p.id))) {
-          advanceToReveal();
-        }
-      } else if (msg.type === 'CAST_BONUS_VOTE') {
-        if (current.phase !== 'bonus_vote' || !current.round) return;
-        const { playerId: voterId, targetId } = msg.payload;
-        bonusVotesRef.current.set(voterId, targetId);
-
-        const bonusVotedIds = Array.from(bonusVotesRef.current.keys());
-        const connectedPlayers = current.players.filter((p) => p.connected);
-
-        const nextState: GameState = {
-          ...current,
-          round: {
-            ...current.round,
-            bonusVotedPlayerIds: bonusVotedIds,
-          },
-        };
-        broadcastState(nextState);
-
-        if (
-          connectedPlayers.length > 0 &&
-          connectedPlayers.every((p) => bonusVotesRef.current.has(p.id))
-        ) {
-          finishBonusVote();
-        }
-      }
-    },
-    [advanceToReveal, advanceToVoting, broadcastState, finishBonusVote]
+  const isHost = Boolean(
+    gameState?.players.find((p) => p.id === playerId && p.isHost)
   );
+
+  const mySubmission = gameState?.round?.submissions?.[playerId] ?? '';
+  const myVote = gameState?.round?.votes?.[playerId] ?? null;
+  const myBonusVote = gameState?.round?.bonusVotes?.[playerId] ?? null;
+
+  const subscribeToRoom = useCallback((roomId: string) => {
+    unsubRef.current?.();
+    roomIdRef.current = roomId;
+
+    const roomRef = doc(db, ROOMS_COLLECTION, roomId);
+    const unsub = onSnapshot(
+      roomRef,
+      (snap) => {
+        if (!snap.exists()) {
+          setConnectionStatus('error');
+          setErrorMsg('Sala não encontrada.');
+          return;
+        }
+        const data = snap.data() as GameState;
+        stateRef.current = data;
+        setGameState(data);
+        setConnectionStatus('connected');
+        setErrorMsg(null);
+      },
+      (err) => {
+        setConnectionStatus('error');
+        setErrorMsg(`Erro de conexão com a sala: ${err.message}`);
+      }
+    );
+
+    unsubRef.current = unsub;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      unsubRef.current?.();
+    };
+  }, []);
 
   // Timer da fase de escrita controlado pelo Host
   useEffect(() => {
@@ -384,352 +257,408 @@ export function useGameRoom() {
 
     const interval = setInterval(() => {
       const current = stateRef.current;
-      if (current?.phase === 'writing' && current.round?.phaseEndsAt) {
+      const roomId = roomIdRef.current;
+      if (current?.phase === 'writing' && current.round?.phaseEndsAt && roomId) {
         if (Date.now() >= current.round.phaseEndsAt) {
-          advanceToVoting();
+          const roomRef = doc(db, ROOMS_COLLECTION, roomId);
+          runTransaction(db, async (tx) => {
+            const snap = await tx.get(roomRef);
+            if (!snap.exists()) return;
+            const latest = snap.data() as GameState;
+            if (latest.phase === 'writing') {
+              tx.set(roomRef, buildVotingState(latest));
+            }
+          }).catch(() => {});
         }
       }
     }, 500);
 
     return () => clearInterval(interval);
-  }, [isHost, gameState?.phase, gameState?.round?.phaseEndsAt, advanceToVoting]);
-
-  // Limpa submissões locais ao mudar de rodada
-  useEffect(() => {
-    if (gameState?.phase === 'writing') {
-      setMyVote(null);
-      setMyBonusVote(null);
-      if (!gameState.round?.submittedPlayerIds.includes(playerId)) {
-        setMySubmission('');
-      }
-    }
-  }, [gameState?.phase, gameState?.round?.roundNumber, gameState?.round?.submittedPlayerIds, playerId]);
-
-  const cleanupClient = useCallback(() => {
-    if (clientRef.current) {
-      clientRef.current.end(true);
-      clientRef.current = null;
-    }
-  }, []);
-
-  // Reconecta automaticamente caso o navegador mobile suspenda a aba ao trocar para o WhatsApp
-  useEffect(() => {
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible' && clientRef.current && !clientRef.current.connected) {
-        clientRef.current.reconnect();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      cleanupClient();
-    };
-  }, [cleanupClient]);
+  }, [isHost, gameState?.phase, gameState?.round?.phaseEndsAt]);
 
   const createRoom = useCallback(
-    (nick: string, avatarId: string, config: GameConfig = { totalRounds: 5, answerTimeSeconds: 90 }) => {
-      cleanupClient();
+    async (
+      nick: string,
+      avatarId: string,
+      config: GameConfig = { totalRounds: 5, answerTimeSeconds: 90 }
+    ) => {
       setConnectionStatus('connecting');
       setErrorMsg(null);
-      setIsHost(true);
 
-      const roomId = generateRoomCode();
-      roomIdRef.current = roomId;
-
-      const client = mqtt.connect(MQTT_BROKER_URL, {
-        clientId: `host_${roomId}_${Math.random().toString(36).slice(2, 7)}`,
-        clean: true,
-        reconnectPeriod: 2000,
-        connectTimeout: 15000,
-        keepalive: 30,
-      });
-      clientRef.current = client;
-
-      client.on('connect', () => {
-        client.subscribe(`${TOPIC_PREFIX}/${roomId}/to-host`, { qos: 1 }, (err) => {
-          if (err) {
-            setConnectionStatus('error');
-            setErrorMsg('Erro ao inscrever no canal da sala.');
-            return;
-          }
-
-          const url = new URL(window.location.href);
-          url.searchParams.set('sala', roomId);
-          window.history.replaceState({}, '', url.toString());
-
-          if (!stateRef.current) {
-            const hostPlayer: Player = {
-              id: playerId,
-              nick: nick.trim(),
-              avatarId,
-              isHost: true,
-              connected: true,
-              score: 0,
-              stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
-            };
-
-            const initialState: GameState = {
-              roomId,
-              phase: 'lobby',
-              config,
-              players: [hostPlayer],
-              round: null,
-            };
-            broadcastState(initialState);
-          } else {
-            // Reenvia estado caso tenha reconectado após voltar de outra aba
-            broadcastState(stateRef.current);
-          }
-          setConnectionStatus('connected');
-        });
-      });
-
-      client.on('message', (_topic, payload) => {
-        try {
-          const msg = JSON.parse(payload.toString()) as ClientMessage;
-          handleHostAction(msg);
-        } catch {
-          // Ignora payload inválido
-        }
-      });
-
-      client.on('error', (err) => {
-        setConnectionStatus('error');
-        setErrorMsg(`Erro de conexão: ${err.message}`);
-      });
-    },
-    [broadcastState, cleanupClient, handleHostAction, playerId]
-  );
-
-  const joinRoom = useCallback(
-    (rawRoomId: string, nick: string, avatarId: string) => {
-      cleanupClient();
-      setConnectionStatus('connecting');
-      setErrorMsg(null);
-      setIsHost(false);
-
-      const roomId = rawRoomId.trim().toLowerCase();
-      roomIdRef.current = roomId;
-
-      const client = mqtt.connect(MQTT_BROKER_URL, {
-        clientId: `guest_${playerId}_${Math.random().toString(36).slice(2, 7)}`,
-        clean: true,
-        reconnectPeriod: 2000,
-        connectTimeout: 15000,
-        keepalive: 30,
-      });
-      clientRef.current = client;
-
-      let receivedState = false;
-      let retryInterval: ReturnType<typeof setInterval> | null = null;
-      let failTimeout: ReturnType<typeof setTimeout> | null = null;
-
-      const clearTimers = () => {
-        if (retryInterval) clearInterval(retryInterval);
-        if (failTimeout) clearTimeout(failTimeout);
-      };
-
-      const sendJoin = () => {
-        if (!client.connected) return;
-        const joinMsg: ClientMessage = {
-          type: 'JOIN',
-          payload: { playerId, nick: nick.trim(), avatarId },
+      try {
+        const roomId = generateRoomCode();
+        const hostPlayer: Player = {
+          id: playerId,
+          nick: nick.trim(),
+          avatarId,
+          isHost: true,
+          connected: true,
+          score: 0,
+          stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
         };
-        client.publish(`${TOPIC_PREFIX}/${roomId}/to-host`, JSON.stringify(joinMsg), {
-          qos: 1,
-        });
-      };
 
-      client.on('connect', () => {
-        client.subscribe(`${TOPIC_PREFIX}/${roomId}/state/${playerId}`, { qos: 1 }, (err) => {
-          if (err) {
-            setConnectionStatus('error');
-            setErrorMsg('Erro ao conectar ao canal da sala.');
-            return;
-          }
+        const initialState: GameState = {
+          roomId,
+          phase: 'lobby',
+          config,
+          players: [hostPlayer],
+          round: null,
+          usedWords: [],
+        };
 
-          sendJoin();
+        await setDoc(doc(db, ROOMS_COLLECTION, roomId), initialState);
 
-          if (!receivedState) {
-            clearTimers();
-            retryInterval = setInterval(() => {
-              if (!receivedState) sendJoin();
-            }, 2500);
+        const url = new URL(window.location.href);
+        url.searchParams.set('sala', roomId);
+        window.history.replaceState({}, '', url.toString());
 
-            failTimeout = setTimeout(() => {
-              if (!receivedState) {
-                clearTimers();
-                setConnectionStatus('error');
-                setErrorMsg(
-                  'Sala não encontrada ou host offline. Peça ao host para manter a aba da sala aberta.'
-                );
-              }
-            }, 15000);
-          }
-        });
-      });
-
-      client.on('message', (_topic, payload) => {
-        try {
-          const msg = JSON.parse(payload.toString()) as HostMessage;
-          if (msg.type === 'STATE_SYNC') {
-            receivedState = true;
-            clearTimers();
-            setConnectionStatus('connected');
-            setErrorMsg(null);
-            stateRef.current = msg.payload;
-            setGameState(msg.payload);
-          } else if (msg.type === 'ERROR') {
-            setErrorMsg(msg.payload.message);
-          }
-        } catch {
-          // Ignora payload inválido
-        }
-      });
-
-      client.on('error', () => {
-        if (!receivedState) {
-          clearTimers();
-          setConnectionStatus('error');
-          setErrorMsg('Erro ao conectar ao servidor da sala.');
-        }
-      });
-    },
-    [cleanupClient, playerId]
-  );
-
-  const sendToHost = useCallback(
-    (msg: ClientMessage) => {
-      if (isHost) {
-        handleHostAction(msg);
-      } else if (clientRef.current?.connected && roomIdRef.current) {
-        clientRef.current.publish(
-          `${TOPIC_PREFIX}/${roomIdRef.current}/to-host`,
-          JSON.stringify(msg),
-          { qos: 1 }
+        subscribeToRoom(roomId);
+      } catch (err) {
+        setConnectionStatus('error');
+        setErrorMsg(
+          err instanceof Error ? `Erro ao criar sala: ${err.message}` : 'Erro ao criar sala.'
         );
       }
     },
-    [handleHostAction, isHost]
+    [playerId, subscribeToRoom]
+  );
+
+  const joinRoom = useCallback(
+    async (rawRoomId: string, nick: string, avatarId: string) => {
+      setConnectionStatus('connecting');
+      setErrorMsg(null);
+
+      const roomId = rawRoomId.trim().toLowerCase();
+      const roomRef = doc(db, ROOMS_COLLECTION, roomId);
+
+      try {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(roomRef);
+          if (!snap.exists()) {
+            throw new Error('Sala não encontrada. Verifique o código ou peça um novo link ao host.');
+          }
+          const current = snap.data() as GameState;
+          const existingIdx = current.players.findIndex((p) => p.id === playerId);
+          let nextPlayers: Player[];
+
+          if (existingIdx >= 0) {
+            nextPlayers = current.players.map((p) =>
+              p.id === playerId
+                ? { ...p, nick: nick.trim(), avatarId, connected: true }
+                : p
+            );
+          } else {
+            nextPlayers = [
+              ...current.players,
+              {
+                id: playerId,
+                nick: nick.trim(),
+                avatarId,
+                isHost: false,
+                connected: true,
+                score: 0,
+                stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
+              },
+            ];
+          }
+
+          tx.update(roomRef, { players: nextPlayers });
+        });
+
+        subscribeToRoom(roomId);
+      } catch (err) {
+        setConnectionStatus('error');
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Erro ao entrar na sala.'
+        );
+      }
+    },
+    [playerId, subscribeToRoom]
   );
 
   const updateConfig = useCallback(
-    (config: GameConfig) => {
-      if (!isHost || !stateRef.current) return;
-      broadcastState({ ...stateRef.current, config });
+    async (config: GameConfig) => {
+      if (!isHost || !roomIdRef.current) return;
+      await updateDoc(doc(db, ROOMS_COLLECTION, roomIdRef.current), { config });
     },
-    [broadcastState, isHost]
+    [isHost]
   );
 
-  const startRound = useCallback(
-    (roundNumber: number) => {
-      if (!isHost || !stateRef.current) return;
-      const wordEntry = pickNextWord();
-      currentWordRef.current = wordEntry;
-      submissionsRef.current.clear();
-      votesRef.current.clear();
-      bonusVotesRef.current.clear();
+  const startGame = useCallback(async () => {
+    if (!isHost || !roomIdRef.current) return;
+    const roomRef = doc(db, ROOMS_COLLECTION, roomIdRef.current);
 
-      const endsAt = Date.now() + stateRef.current.config.answerTimeSeconds * 1000;
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return;
+      const current = snap.data() as GameState;
+      const { entry, nextUsed } = pickNextWord([]);
+
+      const resetPlayers = current.players.map((p) => ({
+        ...p,
+        score: 0,
+        stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
+      }));
 
       const nextState: GameState = {
-        ...stateRef.current,
+        ...current,
         phase: 'writing',
+        players: resetPlayers,
+        usedWords: nextUsed,
         round: {
-          roundNumber,
-          word: wordEntry.word,
-          phaseEndsAt: endsAt,
+          roundNumber: 1,
+          word: entry.word,
+          realDefinition: entry.definition,
+          phaseEndsAt: Date.now() + current.config.answerTimeSeconds * 1000,
           submittedPlayerIds: [],
+          submissions: {},
           options: [],
           votedPlayerIds: [],
+          votes: {},
           scoreDeltas: [],
           bonusVotedPlayerIds: [],
+          bonusVotes: {},
           bonusResult: null,
         },
       };
-      broadcastState(nextState);
-    },
-    [broadcastState, isHost, pickNextWord]
-  );
 
-  const startGame = useCallback(() => {
-    if (!isHost || !stateRef.current) return;
-    usedWordsRef.current.clear();
-    const resetPlayers = stateRef.current.players.map((p) => ({
-      ...p,
-      score: 0,
-      stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
-    }));
-    stateRef.current = { ...stateRef.current, players: resetPlayers };
-    startRound(1);
-  }, [isHost, startRound]);
+      tx.set(roomRef, nextState);
+    });
+  }, [isHost]);
 
   const submitDefinition = useCallback(
-    (text: string) => {
-      setMySubmission(text);
-      sendToHost({ type: 'SUBMIT_DEFINITION', payload: { playerId, text } });
+    async (text: string) => {
+      const cleanText = text.trim();
+      if (!cleanText || !roomIdRef.current) return;
+      const roomRef = doc(db, ROOMS_COLLECTION, roomIdRef.current);
+
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return;
+        const current = snap.data() as GameState;
+        if (current.phase !== 'writing' || !current.round) return;
+
+        const nextSubmissions = { ...(current.round.submissions ?? {}), [playerId]: cleanText };
+        const nextSubmittedIds = Object.keys(nextSubmissions);
+
+        let nextState: GameState = {
+          ...current,
+          round: {
+            ...current.round,
+            submissions: nextSubmissions,
+            submittedPlayerIds: nextSubmittedIds,
+          },
+        };
+
+        const connectedPlayers = current.players.filter((p) => p.connected);
+        if (
+          connectedPlayers.length > 0 &&
+          connectedPlayers.every((p) => Boolean(nextSubmissions[p.id]))
+        ) {
+          nextState = buildVotingState(nextState);
+        }
+
+        tx.set(roomRef, nextState);
+      });
     },
-    [playerId, sendToHost]
+    [playerId]
   );
+
+  const forceEndWriting = useCallback(async () => {
+    if (!isHost || !roomIdRef.current) return;
+    const roomRef = doc(db, ROOMS_COLLECTION, roomIdRef.current);
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return;
+      const current = snap.data() as GameState;
+      if (current.phase === 'writing') {
+        tx.set(roomRef, buildVotingState(current));
+      }
+    });
+  }, [isHost]);
 
   const castVote = useCallback(
-    (optionId: string) => {
-      setMyVote(optionId);
-      sendToHost({ type: 'CAST_VOTE', payload: { playerId, optionId } });
+    async (optionId: string) => {
+      if (!roomIdRef.current || optionId === playerId) return;
+      const roomRef = doc(db, ROOMS_COLLECTION, roomIdRef.current);
+
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return;
+        const current = snap.data() as GameState;
+        if (current.phase !== 'voting' || !current.round) return;
+
+        const nextVotes = { ...(current.round.votes ?? {}), [playerId]: optionId };
+        const nextVotedIds = Object.keys(nextVotes);
+
+        let nextState: GameState = {
+          ...current,
+          round: {
+            ...current.round,
+            votes: nextVotes,
+            votedPlayerIds: nextVotedIds,
+          },
+        };
+
+        const connectedPlayers = current.players.filter((p) => p.connected);
+        if (connectedPlayers.length > 0 && connectedPlayers.every((p) => Boolean(nextVotes[p.id]))) {
+          nextState = buildRevealState(nextState);
+        }
+
+        tx.set(roomRef, nextState);
+      });
     },
-    [playerId, sendToHost]
+    [playerId]
   );
 
-  const startBonusVote = useCallback(() => {
-    if (!isHost || !stateRef.current || !stateRef.current.round) return;
-    bonusVotesRef.current.clear();
-    broadcastState({
-      ...stateRef.current,
-      phase: 'bonus_vote',
-      round: {
-        ...stateRef.current.round,
-        bonusVotedPlayerIds: [],
-        bonusResult: null,
-      },
+  const forceEndVoting = useCallback(async () => {
+    if (!isHost || !roomIdRef.current) return;
+    const roomRef = doc(db, ROOMS_COLLECTION, roomIdRef.current);
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return;
+      const current = snap.data() as GameState;
+      if (current.phase === 'voting') {
+        tx.set(roomRef, buildRevealState(current));
+      }
     });
-  }, [broadcastState, isHost]);
+  }, [isHost]);
+
+  const startBonusVote = useCallback(async () => {
+    if (!isHost || !roomIdRef.current) return;
+    const roomRef = doc(db, ROOMS_COLLECTION, roomIdRef.current);
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return;
+      const current = snap.data() as GameState;
+      if (current.phase !== 'reveal' || !current.round) return;
+
+      tx.set(roomRef, {
+        ...current,
+        phase: 'bonus_vote',
+        round: {
+          ...current.round,
+          bonusVotedPlayerIds: [],
+          bonusVotes: {},
+          bonusResult: null,
+        },
+      });
+    });
+  }, [isHost]);
 
   const castBonusVote = useCallback(
-    (targetId: string) => {
-      setMyBonusVote(targetId);
-      sendToHost({ type: 'CAST_BONUS_VOTE', payload: { playerId, targetId } });
+    async (targetId: string) => {
+      if (!roomIdRef.current) return;
+      const roomRef = doc(db, ROOMS_COLLECTION, roomIdRef.current);
+
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return;
+        const current = snap.data() as GameState;
+        if (current.phase !== 'bonus_vote' || !current.round) return;
+
+        const nextBonusVotes = { ...(current.round.bonusVotes ?? {}), [playerId]: targetId };
+        const nextBonusVotedIds = Object.keys(nextBonusVotes);
+
+        let nextState: GameState = {
+          ...current,
+          round: {
+            ...current.round,
+            bonusVotes: nextBonusVotes,
+            bonusVotedPlayerIds: nextBonusVotedIds,
+          },
+        };
+
+        const connectedPlayers = current.players.filter((p) => p.connected);
+        if (
+          connectedPlayers.length > 0 &&
+          connectedPlayers.every((p) => Boolean(nextBonusVotes[p.id]))
+        ) {
+          nextState = buildBonusResultState(nextState);
+        }
+
+        tx.set(roomRef, nextState);
+      });
     },
-    [playerId, sendToHost]
+    [playerId]
   );
 
-  const nextRound = useCallback(() => {
-    if (!isHost || !stateRef.current || !stateRef.current.round) return;
-    const { roundNumber } = stateRef.current.round;
-    if (roundNumber >= stateRef.current.config.totalRounds) {
-      broadcastState({ ...stateRef.current, phase: 'finished' });
-    } else {
-      startRound(roundNumber + 1);
-    }
-  }, [broadcastState, isHost, startRound]);
-
-  const playAgain = useCallback(() => {
-    if (!isHost || !stateRef.current) return;
-    usedWordsRef.current.clear();
-    const resetPlayers = stateRef.current.players.map((p) => ({
-      ...p,
-      score: 0,
-      stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
-    }));
-    broadcastState({
-      ...stateRef.current,
-      phase: 'lobby',
-      players: resetPlayers,
-      round: null,
+  const forceEndBonusVote = useCallback(async () => {
+    if (!isHost || !roomIdRef.current) return;
+    const roomRef = doc(db, ROOMS_COLLECTION, roomIdRef.current);
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return;
+      const current = snap.data() as GameState;
+      if (current.phase === 'bonus_vote') {
+        tx.set(roomRef, buildBonusResultState(current));
+      }
     });
-  }, [broadcastState, isHost]);
+  }, [isHost]);
+
+  const nextRound = useCallback(async () => {
+    if (!isHost || !roomIdRef.current) return;
+    const roomRef = doc(db, ROOMS_COLLECTION, roomIdRef.current);
+
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return;
+      const current = snap.data() as GameState;
+      if (!current.round) return;
+
+      const currentRoundNum = current.round.roundNumber;
+      if (currentRoundNum >= current.config.totalRounds) {
+        tx.set(roomRef, { ...current, phase: 'finished' });
+        return;
+      }
+
+      const { entry, nextUsed } = pickNextWord(current.usedWords ?? []);
+      tx.set(roomRef, {
+        ...current,
+        phase: 'writing',
+        usedWords: nextUsed,
+        round: {
+          roundNumber: currentRoundNum + 1,
+          word: entry.word,
+          realDefinition: entry.definition,
+          phaseEndsAt: Date.now() + current.config.answerTimeSeconds * 1000,
+          submittedPlayerIds: [],
+          submissions: {},
+          options: [],
+          votedPlayerIds: [],
+          votes: {},
+          scoreDeltas: [],
+          bonusVotedPlayerIds: [],
+          bonusVotes: {},
+          bonusResult: null,
+        },
+      });
+    });
+  }, [isHost]);
+
+  const playAgain = useCallback(async () => {
+    if (!isHost || !roomIdRef.current) return;
+    const roomRef = doc(db, ROOMS_COLLECTION, roomIdRef.current);
+
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return;
+      const current = snap.data() as GameState;
+      const resetPlayers = current.players.map((p) => ({
+        ...p,
+        score: 0,
+        stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
+      }));
+
+      tx.set(roomRef, {
+        ...current,
+        phase: 'lobby',
+        players: resetPlayers,
+        usedWords: [],
+        round: null,
+      });
+    });
+  }, [isHost]);
 
   return {
     playerId,
@@ -745,12 +674,12 @@ export function useGameRoom() {
     updateConfig,
     startGame,
     submitDefinition,
-    forceEndWriting: advanceToVoting,
+    forceEndWriting,
     castVote,
-    forceEndVoting: advanceToReveal,
+    forceEndVoting,
     startBonusVote,
     castBonusVote,
-    forceEndBonusVote: finishBonusVote,
+    forceEndBonusVote,
     nextRound,
     playAgain,
   };
