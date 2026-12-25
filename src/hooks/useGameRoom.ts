@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import Peer, { type DataConnection } from 'peerjs';
+import mqtt, { type MqttClient } from 'mqtt';
 import { DIFFICULT_WORDS, type WordEntry } from '../data/words';
 import type {
   BonusResult,
@@ -11,6 +11,9 @@ import type {
   Player,
   RoundScoreDelta,
 } from '../types/game';
+
+const MQTT_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
+const TOPIC_PREFIX = 'verbo-oculto/v1';
 
 function getOrCreatePlayerId(): string {
   const key = 'verbo_oculto_player_id';
@@ -58,7 +61,6 @@ function sanitizeStateForGuest(state: GameState, guestId: string): GameState {
       options: state.round.options.map((opt) => ({
         id: opt.id === '__REAL__' ? 'opt_real_hidden' : opt.id,
         text: opt.text,
-        // Informa apenas se a opção é do próprio convidado para bloquear o auto-voto na UI
         authorId: opt.authorId === guestId ? guestId : undefined,
         isReal: undefined,
         voterIds: [],
@@ -79,28 +81,32 @@ export function useGameRoom() {
   const [myVote, setMyVote] = useState<string | null>(null);
   const [myBonusVote, setMyBonusVote] = useState<string | null>(null);
 
-  const peerRef = useRef<Peer | null>(null);
-  const hostConnRef = useRef<DataConnection | null>(null);
-  const guestConnsRef = useRef<Map<string, { conn: DataConnection; playerId: string }>>(new Map());
+  const clientRef = useRef<MqttClient | null>(null);
+  const roomIdRef = useRef<string | null>(null);
   const stateRef = useRef<GameState | null>(null);
 
   // Dados privados da rodada atual mantidos apenas no Host
   const currentWordRef = useRef<WordEntry | null>(null);
   const usedWordsRef = useRef<Set<string>>(new Set());
   const submissionsRef = useRef<Map<string, string>>(new Map());
-  const votesRef = useRef<Map<string, string>>(new Map()); // voterId -> optionId
-  const bonusVotesRef = useRef<Map<string, string>>(new Map()); // voterId -> targetId ('__NONE__' or playerId)
+  const votesRef = useRef<Map<string, string>>(new Map());
+  const bonusVotesRef = useRef<Map<string, string>>(new Map());
 
   const broadcastState = useCallback((nextState: GameState) => {
     stateRef.current = nextState;
     setGameState(nextState);
 
-    for (const entry of guestConnsRef.current.values()) {
-      if (entry.conn.open) {
-        const sanitized = sanitizeStateForGuest(nextState, entry.playerId);
-        const msg: HostMessage = { type: 'STATE_SYNC', payload: sanitized };
-        entry.conn.send(msg);
-      }
+    const client = clientRef.current;
+    const roomId = roomIdRef.current;
+    if (!client || !client.connected || !roomId) return;
+
+    for (const p of nextState.players) {
+      if (p.isHost) continue;
+      const sanitized = sanitizeStateForGuest(nextState, p.id);
+      const msg: HostMessage = { type: 'STATE_SYNC', payload: sanitized };
+      client.publish(`${TOPIC_PREFIX}/${roomId}/state/${p.id}`, JSON.stringify(msg), {
+        qos: 1,
+      });
     }
   }, []);
 
@@ -276,7 +282,32 @@ export function useGameRoom() {
       const current = stateRef.current;
       if (!current) return;
 
-      if (msg.type === 'SUBMIT_DEFINITION') {
+      if (msg.type === 'JOIN') {
+        const { playerId: guestId, nick: guestNick, avatarId: guestAvatar } = msg.payload;
+        const existingIdx = current.players.findIndex((p) => p.id === guestId);
+        let nextPlayers: Player[];
+        if (existingIdx >= 0) {
+          nextPlayers = current.players.map((p) =>
+            p.id === guestId
+              ? { ...p, nick: guestNick.trim(), avatarId: guestAvatar, connected: true }
+              : p
+          );
+        } else {
+          nextPlayers = [
+            ...current.players,
+            {
+              id: guestId,
+              nick: guestNick.trim(),
+              avatarId: guestAvatar,
+              isHost: false,
+              connected: true,
+              score: 0,
+              stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
+            },
+          ];
+        }
+        broadcastState({ ...current, players: nextPlayers });
+      } else if (msg.type === 'SUBMIT_DEFINITION') {
         if (current.phase !== 'writing' || !current.round) return;
         const cleanText = msg.payload.text.trim();
         if (!cleanText) return;
@@ -300,9 +331,8 @@ export function useGameRoom() {
       } else if (msg.type === 'CAST_VOTE') {
         if (current.phase !== 'voting' || !current.round) return;
         const { playerId: voterId, optionId } = msg.payload;
-        // Mapeia o ID mascarado do convidado de volta para '__REAL__'
         const resolvedOptionId = optionId === 'opt_real_hidden' ? '__REAL__' : optionId;
-        if (resolvedOptionId === voterId) return; // Não pode votar na própria definição
+        if (resolvedOptionId === voterId) return;
 
         votesRef.current.set(voterId, resolvedOptionId);
         const votedIds = Array.from(votesRef.current.keys());
@@ -375,177 +405,212 @@ export function useGameRoom() {
     }
   }, [gameState?.phase, gameState?.round?.roundNumber, gameState?.round?.submittedPlayerIds, playerId]);
 
-  const cleanupPeer = useCallback(() => {
-    peerRef.current?.destroy();
-    peerRef.current = null;
-    hostConnRef.current = null;
-    guestConnsRef.current.clear();
+  const cleanupClient = useCallback(() => {
+    if (clientRef.current) {
+      clientRef.current.end(true);
+      clientRef.current = null;
+    }
+  }, []);
+
+  // Reconecta automaticamente caso o navegador mobile suspenda a aba ao trocar para o WhatsApp
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && clientRef.current && !clientRef.current.connected) {
+        clientRef.current.reconnect();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
   useEffect(() => {
     return () => {
-      cleanupPeer();
+      cleanupClient();
     };
-  }, [cleanupPeer]);
+  }, [cleanupClient]);
 
   const createRoom = useCallback(
     (nick: string, avatarId: string, config: GameConfig = { totalRounds: 5, answerTimeSeconds: 90 }) => {
-      cleanupPeer();
+      cleanupClient();
       setConnectionStatus('connecting');
       setErrorMsg(null);
       setIsHost(true);
 
       const roomId = generateRoomCode();
-      const peer = new Peer(roomId, { debug: 1 });
-      peerRef.current = peer;
+      roomIdRef.current = roomId;
 
-      peer.on('open', () => {
-        const url = new URL(window.location.href);
-        url.searchParams.set('sala', roomId);
-        window.history.replaceState({}, '', url.toString());
-
-        const hostPlayer: Player = {
-          id: playerId,
-          nick: nick.trim(),
-          avatarId,
-          isHost: true,
-          connected: true,
-          score: 0,
-          stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
-        };
-
-        const initialState: GameState = {
-          roomId,
-          phase: 'lobby',
-          config,
-          players: [hostPlayer],
-          round: null,
-        };
-
-        setConnectionStatus('connected');
-        broadcastState(initialState);
+      const client = mqtt.connect(MQTT_BROKER_URL, {
+        clientId: `host_${roomId}_${Math.random().toString(36).slice(2, 7)}`,
+        clean: true,
+        reconnectPeriod: 2000,
+        connectTimeout: 15000,
+        keepalive: 30,
       });
+      clientRef.current = client;
 
-      peer.on('connection', (conn) => {
-        conn.on('data', (raw) => {
-          const msg = raw as ClientMessage;
-          const current = stateRef.current;
-          if (!current) return;
+      client.on('connect', () => {
+        client.subscribe(`${TOPIC_PREFIX}/${roomId}/to-host`, { qos: 1 }, (err) => {
+          if (err) {
+            setConnectionStatus('error');
+            setErrorMsg('Erro ao inscrever no canal da sala.');
+            return;
+          }
 
-          if (msg.type === 'JOIN') {
-            const { playerId: guestId, nick: guestNick, avatarId: guestAvatar } = msg.payload;
-            guestConnsRef.current.set(conn.connectionId, { conn, playerId: guestId });
+          const url = new URL(window.location.href);
+          url.searchParams.set('sala', roomId);
+          window.history.replaceState({}, '', url.toString());
 
-            const existingIdx = current.players.findIndex((p) => p.id === guestId);
-            let nextPlayers: Player[];
-            if (existingIdx >= 0) {
-              nextPlayers = current.players.map((p) =>
-                p.id === guestId
-                  ? { ...p, nick: guestNick.trim(), avatarId: guestAvatar, connected: true }
-                  : p
-              );
-            } else {
-              nextPlayers = [
-                ...current.players,
-                {
-                  id: guestId,
-                  nick: guestNick.trim(),
-                  avatarId: guestAvatar,
-                  isHost: false,
-                  connected: true,
-                  score: 0,
-                  stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
-                },
-              ];
-            }
+          if (!stateRef.current) {
+            const hostPlayer: Player = {
+              id: playerId,
+              nick: nick.trim(),
+              avatarId,
+              isHost: true,
+              connected: true,
+              score: 0,
+              stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
+            };
 
-            broadcastState({ ...current, players: nextPlayers });
+            const initialState: GameState = {
+              roomId,
+              phase: 'lobby',
+              config,
+              players: [hostPlayer],
+              round: null,
+            };
+            broadcastState(initialState);
           } else {
-            handleHostAction(msg);
+            // Reenvia estado caso tenha reconectado após voltar de outra aba
+            broadcastState(stateRef.current);
           }
-        });
-
-        conn.on('close', () => {
-          const entry = guestConnsRef.current.get(conn.connectionId);
-          guestConnsRef.current.delete(conn.connectionId);
-          if (entry && stateRef.current) {
-            const nextPlayers = stateRef.current.players.map((p) =>
-              p.id === entry.playerId ? { ...p, connected: false } : p
-            );
-            broadcastState({ ...stateRef.current, players: nextPlayers });
-          }
+          setConnectionStatus('connected');
         });
       });
 
-      peer.on('error', (err) => {
+      client.on('message', (_topic, payload) => {
+        try {
+          const msg = JSON.parse(payload.toString()) as ClientMessage;
+          handleHostAction(msg);
+        } catch {
+          // Ignora payload inválido
+        }
+      });
+
+      client.on('error', (err) => {
         setConnectionStatus('error');
-        setErrorMsg(`Erro ao criar sala: ${err.message}`);
+        setErrorMsg(`Erro de conexão: ${err.message}`);
       });
     },
-    [broadcastState, cleanupPeer, handleHostAction, playerId]
+    [broadcastState, cleanupClient, handleHostAction, playerId]
   );
 
   const joinRoom = useCallback(
-    (roomId: string, nick: string, avatarId: string) => {
-      cleanupPeer();
+    (rawRoomId: string, nick: string, avatarId: string) => {
+      cleanupClient();
       setConnectionStatus('connecting');
       setErrorMsg(null);
       setIsHost(false);
 
-      const peer = new Peer({ debug: 1 });
-      peerRef.current = peer;
+      const roomId = rawRoomId.trim().toLowerCase();
+      roomIdRef.current = roomId;
 
-      peer.on('open', () => {
-        const conn = peer.connect(roomId.trim().toLowerCase(), { reliable: true });
-        hostConnRef.current = conn;
+      const client = mqtt.connect(MQTT_BROKER_URL, {
+        clientId: `guest_${playerId}_${Math.random().toString(36).slice(2, 7)}`,
+        clean: true,
+        reconnectPeriod: 2000,
+        connectTimeout: 15000,
+        keepalive: 30,
+      });
+      clientRef.current = client;
 
-        const timeout = setTimeout(() => {
-          if (!conn.open) {
-            setConnectionStatus('error');
-            setErrorMsg('Não foi possível conectar à sala. Verifique se o link está correto e o host está online.');
-          }
-        }, 12000);
+      let receivedState = false;
+      let retryInterval: ReturnType<typeof setInterval> | null = null;
+      let failTimeout: ReturnType<typeof setTimeout> | null = null;
 
-        conn.on('open', () => {
-          clearTimeout(timeout);
-          setConnectionStatus('connected');
-          const joinMsg: ClientMessage = {
-            type: 'JOIN',
-            payload: { playerId, nick: nick.trim(), avatarId },
-          };
-          conn.send(joinMsg);
+      const clearTimers = () => {
+        if (retryInterval) clearInterval(retryInterval);
+        if (failTimeout) clearTimeout(failTimeout);
+      };
+
+      const sendJoin = () => {
+        if (!client.connected) return;
+        const joinMsg: ClientMessage = {
+          type: 'JOIN',
+          payload: { playerId, nick: nick.trim(), avatarId },
+        };
+        client.publish(`${TOPIC_PREFIX}/${roomId}/to-host`, JSON.stringify(joinMsg), {
+          qos: 1,
         });
+      };
 
-        conn.on('data', (raw) => {
-          const msg = raw as HostMessage;
+      client.on('connect', () => {
+        client.subscribe(`${TOPIC_PREFIX}/${roomId}/state/${playerId}`, { qos: 1 }, (err) => {
+          if (err) {
+            setConnectionStatus('error');
+            setErrorMsg('Erro ao conectar ao canal da sala.');
+            return;
+          }
+
+          sendJoin();
+
+          if (!receivedState) {
+            clearTimers();
+            retryInterval = setInterval(() => {
+              if (!receivedState) sendJoin();
+            }, 2500);
+
+            failTimeout = setTimeout(() => {
+              if (!receivedState) {
+                clearTimers();
+                setConnectionStatus('error');
+                setErrorMsg(
+                  'Sala não encontrada ou host offline. Peça ao host para manter a aba da sala aberta.'
+                );
+              }
+            }, 15000);
+          }
+        });
+      });
+
+      client.on('message', (_topic, payload) => {
+        try {
+          const msg = JSON.parse(payload.toString()) as HostMessage;
           if (msg.type === 'STATE_SYNC') {
+            receivedState = true;
+            clearTimers();
+            setConnectionStatus('connected');
+            setErrorMsg(null);
             stateRef.current = msg.payload;
             setGameState(msg.payload);
           } else if (msg.type === 'ERROR') {
             setErrorMsg(msg.payload.message);
           }
-        });
-
-        conn.on('close', () => {
-          setConnectionStatus('error');
-          setErrorMsg('Conexão com o host foi encerrada.');
-        });
+        } catch {
+          // Ignora payload inválido
+        }
       });
 
-      peer.on('error', () => {
-        setConnectionStatus('error');
-        setErrorMsg('Sala não encontrada ou erro de conexão P2P.');
+      client.on('error', () => {
+        if (!receivedState) {
+          clearTimers();
+          setConnectionStatus('error');
+          setErrorMsg('Erro ao conectar ao servidor da sala.');
+        }
       });
     },
-    [cleanupPeer, playerId]
+    [cleanupClient, playerId]
   );
 
   const sendToHost = useCallback(
     (msg: ClientMessage) => {
       if (isHost) {
         handleHostAction(msg);
-      } else if (hostConnRef.current?.open) {
-        hostConnRef.current.send(msg);
+      } else if (clientRef.current?.connected && roomIdRef.current) {
+        clientRef.current.publish(
+          `${TOPIC_PREFIX}/${roomIdRef.current}/to-host`,
+          JSON.stringify(msg),
+          { qos: 1 }
+        );
       }
     },
     [handleHostAction, isHost]
