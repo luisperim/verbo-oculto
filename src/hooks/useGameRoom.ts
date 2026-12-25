@@ -10,7 +10,10 @@ import type {
   RoundScoreDelta,
 } from '../types/game';
 
-const MQTT_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
+const MQTT_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+];
 const TOPIC_PREFIX = 'verbo-oculto/v2';
 
 type ClientMessage =
@@ -460,12 +463,16 @@ function humanizeRealDefinition(definition: string, playerTexts: string[]): stri
       const roomId = generateRoomCode();
       roomIdRef.current = roomId;
 
-      const client = mqtt.connect(MQTT_BROKER_URL, {
+      const client = mqtt.connect(MQTT_BROKERS[0], {
         clientId: `host_${roomId}`,
         clean: false,
         reconnectPeriod: 2000,
-        connectTimeout: 15000,
-        keepalive: 30,
+        connectTimeout: 8000,
+        keepalive: 25,
+        servers: [
+          { host: 'broker.emqx.io', port: 8084, protocol: 'wss' },
+          { host: 'broker.hivemq.com', port: 8884, protocol: 'wss' },
+        ],
       });
       clientRef.current = client;
 
@@ -482,10 +489,6 @@ function humanizeRealDefinition(definition: string, playerTexts: string[]): stri
             JSON.stringify({ alive: true, createdAt: Date.now() }),
             { qos: 1, retain: true }
           );
-
-          const url = new URL(window.location.href);
-          url.searchParams.set('sala', roomId);
-          window.history.replaceState({}, '', url.toString());
 
           if (!stateRef.current) {
             const hostPlayer: Player = {
@@ -540,12 +543,16 @@ function humanizeRealDefinition(definition: string, playerTexts: string[]): stri
       const roomId = rawRoomId.trim().toLowerCase();
       roomIdRef.current = roomId;
 
-      const client = mqtt.connect(MQTT_BROKER_URL, {
+      const client = mqtt.connect(MQTT_BROKERS[0], {
         clientId: `guest_${roomId}_${playerId}`,
         clean: true,
         reconnectPeriod: 2000,
-        connectTimeout: 15000,
-        keepalive: 30,
+        connectTimeout: 8000,
+        keepalive: 25,
+        servers: [
+          { host: 'broker.emqx.io', port: 8084, protocol: 'wss' },
+          { host: 'broker.hivemq.com', port: 8884, protocol: 'wss' },
+        ],
       });
       clientRef.current = client;
 
@@ -590,10 +597,10 @@ function humanizeRealDefinition(definition: string, playerTexts: string[]): stri
                 clearTimers();
                 setConnectionStatus('error');
                 setErrorMsg(
-                  'Sala não encontrada ou host offline. Peça ao host para manter a aba da sala aberta.'
+                  'Sala não encontrada ou host offline. Peça ao host para criar uma nova sala e enviar o link atualizado.'
                 );
               }
-            }, 25000);
+            }, 45000);
           }
         });
       });
