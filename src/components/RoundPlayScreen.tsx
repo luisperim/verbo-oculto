@@ -72,8 +72,6 @@ export function RoundPlayScreen({
   const sortedPlayers = [...gameState.players].sort((a, b) => b.score - a.score);
 
   const hasSubmitted = round.submittedPlayerIds.includes(playerId);
-  const hasVoted = round.votedPlayerIds.includes(playerId);
-  const hasBonusVoted = round.bonusVotedPlayerIds.includes(playerId);
 
   const timerProgress = Math.min(
     100,
@@ -263,7 +261,7 @@ export function RoundPlayScreen({
                 Qual é o significado verdadeiro?
               </h3>
               <p className="text-xs sm:text-sm text-slate-400">
-                Vote na definição que você acha que é a do dicionário. Você não pode votar na sua.
+                Vote na definição que você acha que é a verdadeira. Você pode trocar seu voto até todos votarem.
               </p>
             </div>
             <span className="text-xs font-semibold text-amber-300 shrink-0">
@@ -279,15 +277,13 @@ export function RoundPlayScreen({
                 <button
                   key={opt.id}
                   type="button"
-                  disabled={hasVoted || isMine}
+                  disabled={isSelected || isMine}
                   onClick={() => onCastVote(opt.id)}
                   className={`w-full text-left p-4 sm:p-5 rounded-2xl border transition-all flex items-start gap-3.5 ${
                     isSelected
-                      ? 'bg-amber-400/15 border-amber-400 ring-2 ring-amber-400/30'
+                      ? 'bg-amber-400/15 border-amber-400 ring-2 ring-amber-400/30 cursor-default'
                       : isMine
                       ? 'bg-black/20 border-white/5 opacity-60 cursor-not-allowed'
-                      : hasVoted
-                      ? 'bg-black/25 border-white/5 opacity-75 cursor-default'
                       : 'bg-black/35 border-white/10 hover:border-amber-400/50 hover:bg-white/5 cursor-pointer'
                   }`}
                 >
@@ -303,7 +299,7 @@ export function RoundPlayScreen({
                     )}
                     {isSelected && (
                       <span className="inline-block text-[11px] font-semibold text-amber-300">
-                        ✓ Seu voto
+                        ✓ Seu voto (clique em outra opção para alterar)
                       </span>
                     )}
                   </div>
@@ -485,13 +481,11 @@ export function RoundPlayScreen({
                 <button
                   key={p.id}
                   type="button"
-                  disabled={hasBonusVoted}
+                  disabled={isSelected}
                   onClick={() => onCastBonusVote(p.id)}
                   className={`w-full text-left p-4 rounded-2xl border transition-all flex items-start gap-3 ${
                     isSelected
-                      ? 'bg-amber-400/15 border-amber-400 ring-2 ring-amber-400/30'
-                      : hasBonusVoted
-                      ? 'bg-black/25 border-white/5 opacity-75 cursor-default'
+                      ? 'bg-amber-400/15 border-amber-400 ring-2 ring-amber-400/30 cursor-default'
                       : 'bg-black/35 border-white/10 hover:border-amber-400/50 hover:bg-white/5 cursor-pointer'
                   }`}
                 >
@@ -513,13 +507,11 @@ export function RoundPlayScreen({
 
             <button
               type="button"
-              disabled={hasBonusVoted}
+              disabled={myBonusVote === '__NONE__'}
               onClick={() => onCastBonusVote('__NONE__')}
               className={`w-full text-center p-4 rounded-2xl border font-bold text-sm transition-all ${
                 myBonusVote === '__NONE__'
-                  ? 'bg-slate-200 text-slate-950 border-white'
-                  : hasBonusVoted
-                  ? 'bg-black/25 border-white/5 text-slate-500 cursor-default'
+                  ? 'bg-slate-200 text-slate-950 border-white cursor-default'
                   : 'bg-black/40 border-white/15 text-slate-200 hover:bg-white/10 cursor-pointer'
               }`}
             >
