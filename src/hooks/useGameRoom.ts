@@ -1,0 +1,692 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import Peer, { type DataConnection } from 'peerjs';
+import { DIFFICULT_WORDS, type WordEntry } from '../data/words';
+import type {
+  BonusResult,
+  ClientMessage,
+  DefinitionOption,
+  GameConfig,
+  GameState,
+  HostMessage,
+  Player,
+  RoundScoreDelta,
+} from '../types/game';
+
+function getOrCreatePlayerId(): string {
+  const key = 'verbo_oculto_player_id';
+  let id = sessionStorage.getItem(key);
+  if (!id) {
+    id = 'p_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+    sessionStorage.setItem(key, id);
+  }
+  return id;
+}
+
+function generateRoomCode(): string {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `verbo-${code}`;
+}
+
+function shuffleArray<T>(items: T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+/**
+ * Sanitiza o estado enviado aos convidados para que ninguém possa
+ * inspecionar o tráfego de rede e descobrir qual definição é a verdadeira
+ * antes da fase de revelação.
+ */
+function sanitizeStateForGuest(state: GameState, guestId: string): GameState {
+  if (!state.round) return state;
+  const hideTruth = state.phase === 'writing' || state.phase === 'voting';
+  if (!hideTruth) return state;
+
+  return {
+    ...state,
+    round: {
+      ...state.round,
+      realDefinition: undefined,
+      options: state.round.options.map((opt) => ({
+        id: opt.id === '__REAL__' ? 'opt_real_hidden' : opt.id,
+        text: opt.text,
+        // Informa apenas se a opção é do próprio convidado para bloquear o auto-voto na UI
+        authorId: opt.authorId === guestId ? guestId : undefined,
+        isReal: undefined,
+        voterIds: [],
+      })),
+    },
+  };
+}
+
+export function useGameRoom() {
+  const [playerId] = useState<string>(() => getOrCreatePlayerId());
+  const [gameState, setGameState] = useState<GameState | null>(null);
+  const [isHost, setIsHost] = useState(false);
+  const [connectionStatus, setConnectionStatus] = useState<
+    'idle' | 'connecting' | 'connected' | 'error'
+  >('idle');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [mySubmission, setMySubmission] = useState<string>('');
+  const [myVote, setMyVote] = useState<string | null>(null);
+  const [myBonusVote, setMyBonusVote] = useState<string | null>(null);
+
+  const peerRef = useRef<Peer | null>(null);
+  const hostConnRef = useRef<DataConnection | null>(null);
+  const guestConnsRef = useRef<Map<string, { conn: DataConnection; playerId: string }>>(new Map());
+  const stateRef = useRef<GameState | null>(null);
+
+  // Dados privados da rodada atual mantidos apenas no Host
+  const currentWordRef = useRef<WordEntry | null>(null);
+  const usedWordsRef = useRef<Set<string>>(new Set());
+  const submissionsRef = useRef<Map<string, string>>(new Map());
+  const votesRef = useRef<Map<string, string>>(new Map()); // voterId -> optionId
+  const bonusVotesRef = useRef<Map<string, string>>(new Map()); // voterId -> targetId ('__NONE__' or playerId)
+
+  const broadcastState = useCallback((nextState: GameState) => {
+    stateRef.current = nextState;
+    setGameState(nextState);
+
+    for (const entry of guestConnsRef.current.values()) {
+      if (entry.conn.open) {
+        const sanitized = sanitizeStateForGuest(nextState, entry.playerId);
+        const msg: HostMessage = { type: 'STATE_SYNC', payload: sanitized };
+        entry.conn.send(msg);
+      }
+    }
+  }, []);
+
+  const pickNextWord = useCallback((): WordEntry => {
+    const available = DIFFICULT_WORDS.filter((w) => !usedWordsRef.current.has(w.word));
+    const pool = available.length > 0 ? available : DIFFICULT_WORDS;
+    if (available.length === 0) {
+      usedWordsRef.current.clear();
+    }
+    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    usedWordsRef.current.add(chosen.word);
+    return chosen;
+  }, []);
+
+  const advanceToVoting = useCallback(() => {
+    const current = stateRef.current;
+    const wordEntry = currentWordRef.current;
+    if (!current || !current.round || !wordEntry || current.phase !== 'writing') return;
+
+    const rawOptions: DefinitionOption[] = [
+      {
+        id: '__REAL__',
+        text: wordEntry.definition,
+        isReal: true,
+        voterIds: [],
+      },
+    ];
+
+    for (const [authorId, text] of submissionsRef.current.entries()) {
+      rawOptions.push({
+        id: authorId,
+        text,
+        authorId,
+        isReal: false,
+        voterIds: [],
+      });
+    }
+
+    votesRef.current.clear();
+
+    const nextState: GameState = {
+      ...current,
+      phase: 'voting',
+      round: {
+        ...current.round,
+        phaseEndsAt: null,
+        options: shuffleArray(rawOptions),
+        votedPlayerIds: [],
+      },
+    };
+    broadcastState(nextState);
+  }, [broadcastState]);
+
+  const advanceToReveal = useCallback(() => {
+    const current = stateRef.current;
+    const wordEntry = currentWordRef.current;
+    if (!current || !current.round || !wordEntry || current.phase !== 'voting') return;
+
+    const optionsWithVotes: DefinitionOption[] = current.round.options.map((opt) => {
+      const voterIds: string[] = [];
+      for (const [voterId, votedOptId] of votesRef.current.entries()) {
+        if (votedOptId === opt.id) {
+          voterIds.push(voterId);
+        }
+      }
+      return { ...opt, voterIds };
+    });
+
+    const realOption = optionsWithVotes.find((o) => o.id === '__REAL__');
+    const realVoterSet = new Set(realOption?.voterIds ?? []);
+
+    const votesReceivedByPlayer = new Map<string, number>();
+    for (const opt of optionsWithVotes) {
+      if (opt.id !== '__REAL__' && opt.authorId) {
+        votesReceivedByPlayer.set(opt.authorId, opt.voterIds.length);
+      }
+    }
+
+    const scoreDeltas: RoundScoreDelta[] = [];
+    const updatedPlayers: Player[] = current.players.map((p) => {
+      const votesReceived = votesReceivedByPlayer.get(p.id) ?? 0;
+      const guessedCorrectly = realVoterSet.has(p.id);
+      const pointsEarned = votesReceived + (guessedCorrectly ? 1 : 0);
+
+      scoreDeltas.push({
+        playerId: p.id,
+        votesReceived,
+        guessedCorrectly,
+        pointsEarned,
+      });
+
+      return {
+        ...p,
+        score: p.score + pointsEarned,
+        stats: {
+          ...p.stats,
+          votesReceived: p.stats.votesReceived + votesReceived,
+          correctGuesses: p.stats.correctGuesses + (guessedCorrectly ? 1 : 0),
+        },
+      };
+    });
+
+    const nextState: GameState = {
+      ...current,
+      phase: 'reveal',
+      players: updatedPlayers,
+      round: {
+        ...current.round,
+        realDefinition: wordEntry.definition,
+        options: optionsWithVotes,
+        scoreDeltas,
+      },
+    };
+    broadcastState(nextState);
+  }, [broadcastState]);
+
+  const finishBonusVote = useCallback(() => {
+    const current = stateRef.current;
+    if (!current || !current.round || current.phase !== 'bonus_vote') return;
+
+    const votesByTarget: Record<string, string[]> = {};
+    for (const [voterId, targetId] of bonusVotesRef.current.entries()) {
+      if (!votesByTarget[targetId]) votesByTarget[targetId] = [];
+      votesByTarget[targetId].push(voterId);
+    }
+
+    const totalVotes = bonusVotesRef.current.size;
+    let winnerId: string | null = null;
+
+    if (totalVotes > 0) {
+      for (const [targetId, voters] of Object.entries(votesByTarget)) {
+        if (targetId !== '__NONE__' && voters.length > totalVotes / 2) {
+          winnerId = targetId;
+          break;
+        }
+      }
+    }
+
+    const updatedPlayers = current.players.map((p) => {
+      if (p.id === winnerId) {
+        return {
+          ...p,
+          score: p.score + 2,
+          stats: {
+            ...p.stats,
+            bonusWins: p.stats.bonusWins + 1,
+          },
+        };
+      }
+      return p;
+    });
+
+    const bonusResult: BonusResult = {
+      winnerId,
+      votesByTarget,
+      totalVotes,
+    };
+
+    const nextState: GameState = {
+      ...current,
+      phase: 'bonus_result',
+      players: updatedPlayers,
+      round: {
+        ...current.round,
+        bonusResult,
+      },
+    };
+    broadcastState(nextState);
+  }, [broadcastState]);
+
+  const handleHostAction = useCallback(
+    (msg: ClientMessage) => {
+      const current = stateRef.current;
+      if (!current) return;
+
+      if (msg.type === 'SUBMIT_DEFINITION') {
+        if (current.phase !== 'writing' || !current.round) return;
+        const cleanText = msg.payload.text.trim();
+        if (!cleanText) return;
+
+        submissionsRef.current.set(msg.payload.playerId, cleanText);
+        const submittedIds = Array.from(submissionsRef.current.keys());
+        const connectedPlayers = current.players.filter((p) => p.connected);
+
+        const nextState: GameState = {
+          ...current,
+          round: {
+            ...current.round,
+            submittedPlayerIds: submittedIds,
+          },
+        };
+        broadcastState(nextState);
+
+        if (connectedPlayers.length > 0 && connectedPlayers.every((p) => submissionsRef.current.has(p.id))) {
+          advanceToVoting();
+        }
+      } else if (msg.type === 'CAST_VOTE') {
+        if (current.phase !== 'voting' || !current.round) return;
+        const { playerId: voterId, optionId } = msg.payload;
+        // Mapeia o ID mascarado do convidado de volta para '__REAL__'
+        const resolvedOptionId = optionId === 'opt_real_hidden' ? '__REAL__' : optionId;
+        if (resolvedOptionId === voterId) return; // Não pode votar na própria definição
+
+        votesRef.current.set(voterId, resolvedOptionId);
+        const votedIds = Array.from(votesRef.current.keys());
+        const connectedPlayers = current.players.filter((p) => p.connected);
+
+        const nextState: GameState = {
+          ...current,
+          round: {
+            ...current.round,
+            votedPlayerIds: votedIds,
+          },
+        };
+        broadcastState(nextState);
+
+        if (connectedPlayers.length > 0 && connectedPlayers.every((p) => votesRef.current.has(p.id))) {
+          advanceToReveal();
+        }
+      } else if (msg.type === 'CAST_BONUS_VOTE') {
+        if (current.phase !== 'bonus_vote' || !current.round) return;
+        const { playerId: voterId, targetId } = msg.payload;
+        bonusVotesRef.current.set(voterId, targetId);
+
+        const bonusVotedIds = Array.from(bonusVotesRef.current.keys());
+        const connectedPlayers = current.players.filter((p) => p.connected);
+
+        const nextState: GameState = {
+          ...current,
+          round: {
+            ...current.round,
+            bonusVotedPlayerIds: bonusVotedIds,
+          },
+        };
+        broadcastState(nextState);
+
+        if (
+          connectedPlayers.length > 0 &&
+          connectedPlayers.every((p) => bonusVotesRef.current.has(p.id))
+        ) {
+          finishBonusVote();
+        }
+      }
+    },
+    [advanceToReveal, advanceToVoting, broadcastState, finishBonusVote]
+  );
+
+  // Timer da fase de escrita controlado pelo Host
+  useEffect(() => {
+    if (!isHost || gameState?.phase !== 'writing' || !gameState.round?.phaseEndsAt) return;
+
+    const interval = setInterval(() => {
+      const current = stateRef.current;
+      if (current?.phase === 'writing' && current.round?.phaseEndsAt) {
+        if (Date.now() >= current.round.phaseEndsAt) {
+          advanceToVoting();
+        }
+      }
+    }, 500);
+
+    return () => clearInterval(interval);
+  }, [isHost, gameState?.phase, gameState?.round?.phaseEndsAt, advanceToVoting]);
+
+  // Limpa submissões locais ao mudar de rodada
+  useEffect(() => {
+    if (gameState?.phase === 'writing') {
+      setMyVote(null);
+      setMyBonusVote(null);
+      if (!gameState.round?.submittedPlayerIds.includes(playerId)) {
+        setMySubmission('');
+      }
+    }
+  }, [gameState?.phase, gameState?.round?.roundNumber, gameState?.round?.submittedPlayerIds, playerId]);
+
+  const cleanupPeer = useCallback(() => {
+    peerRef.current?.destroy();
+    peerRef.current = null;
+    hostConnRef.current = null;
+    guestConnsRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cleanupPeer();
+    };
+  }, [cleanupPeer]);
+
+  const createRoom = useCallback(
+    (nick: string, avatarId: string, config: GameConfig = { totalRounds: 5, answerTimeSeconds: 90 }) => {
+      cleanupPeer();
+      setConnectionStatus('connecting');
+      setErrorMsg(null);
+      setIsHost(true);
+
+      const roomId = generateRoomCode();
+      const peer = new Peer(roomId, { debug: 1 });
+      peerRef.current = peer;
+
+      peer.on('open', () => {
+        const url = new URL(window.location.href);
+        url.searchParams.set('sala', roomId);
+        window.history.replaceState({}, '', url.toString());
+
+        const hostPlayer: Player = {
+          id: playerId,
+          nick: nick.trim(),
+          avatarId,
+          isHost: true,
+          connected: true,
+          score: 0,
+          stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
+        };
+
+        const initialState: GameState = {
+          roomId,
+          phase: 'lobby',
+          config,
+          players: [hostPlayer],
+          round: null,
+        };
+
+        setConnectionStatus('connected');
+        broadcastState(initialState);
+      });
+
+      peer.on('connection', (conn) => {
+        conn.on('data', (raw) => {
+          const msg = raw as ClientMessage;
+          const current = stateRef.current;
+          if (!current) return;
+
+          if (msg.type === 'JOIN') {
+            const { playerId: guestId, nick: guestNick, avatarId: guestAvatar } = msg.payload;
+            guestConnsRef.current.set(conn.connectionId, { conn, playerId: guestId });
+
+            const existingIdx = current.players.findIndex((p) => p.id === guestId);
+            let nextPlayers: Player[];
+            if (existingIdx >= 0) {
+              nextPlayers = current.players.map((p) =>
+                p.id === guestId
+                  ? { ...p, nick: guestNick.trim(), avatarId: guestAvatar, connected: true }
+                  : p
+              );
+            } else {
+              nextPlayers = [
+                ...current.players,
+                {
+                  id: guestId,
+                  nick: guestNick.trim(),
+                  avatarId: guestAvatar,
+                  isHost: false,
+                  connected: true,
+                  score: 0,
+                  stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
+                },
+              ];
+            }
+
+            broadcastState({ ...current, players: nextPlayers });
+          } else {
+            handleHostAction(msg);
+          }
+        });
+
+        conn.on('close', () => {
+          const entry = guestConnsRef.current.get(conn.connectionId);
+          guestConnsRef.current.delete(conn.connectionId);
+          if (entry && stateRef.current) {
+            const nextPlayers = stateRef.current.players.map((p) =>
+              p.id === entry.playerId ? { ...p, connected: false } : p
+            );
+            broadcastState({ ...stateRef.current, players: nextPlayers });
+          }
+        });
+      });
+
+      peer.on('error', (err) => {
+        setConnectionStatus('error');
+        setErrorMsg(`Erro ao criar sala: ${err.message}`);
+      });
+    },
+    [broadcastState, cleanupPeer, handleHostAction, playerId]
+  );
+
+  const joinRoom = useCallback(
+    (roomId: string, nick: string, avatarId: string) => {
+      cleanupPeer();
+      setConnectionStatus('connecting');
+      setErrorMsg(null);
+      setIsHost(false);
+
+      const peer = new Peer({ debug: 1 });
+      peerRef.current = peer;
+
+      peer.on('open', () => {
+        const conn = peer.connect(roomId.trim().toLowerCase(), { reliable: true });
+        hostConnRef.current = conn;
+
+        const timeout = setTimeout(() => {
+          if (!conn.open) {
+            setConnectionStatus('error');
+            setErrorMsg('Não foi possível conectar à sala. Verifique se o link está correto e o host está online.');
+          }
+        }, 12000);
+
+        conn.on('open', () => {
+          clearTimeout(timeout);
+          setConnectionStatus('connected');
+          const joinMsg: ClientMessage = {
+            type: 'JOIN',
+            payload: { playerId, nick: nick.trim(), avatarId },
+          };
+          conn.send(joinMsg);
+        });
+
+        conn.on('data', (raw) => {
+          const msg = raw as HostMessage;
+          if (msg.type === 'STATE_SYNC') {
+            stateRef.current = msg.payload;
+            setGameState(msg.payload);
+          } else if (msg.type === 'ERROR') {
+            setErrorMsg(msg.payload.message);
+          }
+        });
+
+        conn.on('close', () => {
+          setConnectionStatus('error');
+          setErrorMsg('Conexão com o host foi encerrada.');
+        });
+      });
+
+      peer.on('error', () => {
+        setConnectionStatus('error');
+        setErrorMsg('Sala não encontrada ou erro de conexão P2P.');
+      });
+    },
+    [cleanupPeer, playerId]
+  );
+
+  const sendToHost = useCallback(
+    (msg: ClientMessage) => {
+      if (isHost) {
+        handleHostAction(msg);
+      } else if (hostConnRef.current?.open) {
+        hostConnRef.current.send(msg);
+      }
+    },
+    [handleHostAction, isHost]
+  );
+
+  const updateConfig = useCallback(
+    (config: GameConfig) => {
+      if (!isHost || !stateRef.current) return;
+      broadcastState({ ...stateRef.current, config });
+    },
+    [broadcastState, isHost]
+  );
+
+  const startRound = useCallback(
+    (roundNumber: number) => {
+      if (!isHost || !stateRef.current) return;
+      const wordEntry = pickNextWord();
+      currentWordRef.current = wordEntry;
+      submissionsRef.current.clear();
+      votesRef.current.clear();
+      bonusVotesRef.current.clear();
+
+      const endsAt = Date.now() + stateRef.current.config.answerTimeSeconds * 1000;
+
+      const nextState: GameState = {
+        ...stateRef.current,
+        phase: 'writing',
+        round: {
+          roundNumber,
+          word: wordEntry.word,
+          phaseEndsAt: endsAt,
+          submittedPlayerIds: [],
+          options: [],
+          votedPlayerIds: [],
+          scoreDeltas: [],
+          bonusVotedPlayerIds: [],
+          bonusResult: null,
+        },
+      };
+      broadcastState(nextState);
+    },
+    [broadcastState, isHost, pickNextWord]
+  );
+
+  const startGame = useCallback(() => {
+    if (!isHost || !stateRef.current) return;
+    usedWordsRef.current.clear();
+    const resetPlayers = stateRef.current.players.map((p) => ({
+      ...p,
+      score: 0,
+      stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
+    }));
+    stateRef.current = { ...stateRef.current, players: resetPlayers };
+    startRound(1);
+  }, [isHost, startRound]);
+
+  const submitDefinition = useCallback(
+    (text: string) => {
+      setMySubmission(text);
+      sendToHost({ type: 'SUBMIT_DEFINITION', payload: { playerId, text } });
+    },
+    [playerId, sendToHost]
+  );
+
+  const castVote = useCallback(
+    (optionId: string) => {
+      setMyVote(optionId);
+      sendToHost({ type: 'CAST_VOTE', payload: { playerId, optionId } });
+    },
+    [playerId, sendToHost]
+  );
+
+  const startBonusVote = useCallback(() => {
+    if (!isHost || !stateRef.current || !stateRef.current.round) return;
+    bonusVotesRef.current.clear();
+    broadcastState({
+      ...stateRef.current,
+      phase: 'bonus_vote',
+      round: {
+        ...stateRef.current.round,
+        bonusVotedPlayerIds: [],
+        bonusResult: null,
+      },
+    });
+  }, [broadcastState, isHost]);
+
+  const castBonusVote = useCallback(
+    (targetId: string) => {
+      setMyBonusVote(targetId);
+      sendToHost({ type: 'CAST_BONUS_VOTE', payload: { playerId, targetId } });
+    },
+    [playerId, sendToHost]
+  );
+
+  const nextRound = useCallback(() => {
+    if (!isHost || !stateRef.current || !stateRef.current.round) return;
+    const { roundNumber } = stateRef.current.round;
+    if (roundNumber >= stateRef.current.config.totalRounds) {
+      broadcastState({ ...stateRef.current, phase: 'finished' });
+    } else {
+      startRound(roundNumber + 1);
+    }
+  }, [broadcastState, isHost, startRound]);
+
+  const playAgain = useCallback(() => {
+    if (!isHost || !stateRef.current) return;
+    usedWordsRef.current.clear();
+    const resetPlayers = stateRef.current.players.map((p) => ({
+      ...p,
+      score: 0,
+      stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
+    }));
+    broadcastState({
+      ...stateRef.current,
+      phase: 'lobby',
+      players: resetPlayers,
+      round: null,
+    });
+  }, [broadcastState, isHost]);
+
+  return {
+    playerId,
+    gameState,
+    isHost,
+    connectionStatus,
+    errorMsg,
+    mySubmission,
+    myVote,
+    myBonusVote,
+    createRoom,
+    joinRoom,
+    updateConfig,
+    startGame,
+    submitDefinition,
+    forceEndWriting: advanceToVoting,
+    castVote,
+    forceEndVoting: advanceToReveal,
+    startBonusVote,
+    castBonusVote,
+    forceEndBonusVote: finishBonusVote,
+    nextRound,
+    playAgain,
+  };
+}
