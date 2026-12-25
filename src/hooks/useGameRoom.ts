@@ -11,7 +11,7 @@ import type {
   RoundScoreDelta,
 } from '../types/game';
 
-const ROOMS_COLLECTION = 'verbo_oculto_rooms';
+const ROOMS_COLLECTION = 'rooms';
 
 function getOrCreatePlayerId(): string {
   const key = 'verbo_oculto_player_id';
@@ -297,13 +297,15 @@ export function useGameRoom() {
           stats: { votesReceived: 0, correctGuesses: 0, bonusWins: 0 },
         };
 
-        const initialState: GameState = {
+        const initialState: GameState & { isPrivate: boolean; gameType: string } = {
           roomId,
           phase: 'lobby',
           config,
           players: [hostPlayer],
           round: null,
           usedWords: [],
+          isPrivate: true,
+          gameType: 'verbo-oculto',
         };
 
         await setDoc(doc(db, ROOMS_COLLECTION, roomId), initialState);
